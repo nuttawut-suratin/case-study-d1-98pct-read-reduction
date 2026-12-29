@@ -1,33 +1,39 @@
-# Cutting Cloudflare D1 Rows Read by 98% Under 685K Requests/Day
+# Cutting Cloudflare D1 Rows Read by ~98% Under Peak Edge Traffic
 
-**An architectural case study on eliminating runaway SQLite-at-the-edge read amplification using tiered caching and hot/cold schema separation — with zero downtime and zero data loss.**
+**An architectural case study on eliminating runaway SQLite-at-the-edge read amplification using tiered caching, selective indexing, and hot/cold schema separation — with zero planned downtime.**
 
 ---
 
-## Context & Scale
+## Context & Measurement Scope
 
-**StudioFlow Cloud** operates a multi-product photography SaaS suite across **16 Cloudflare Workers** serving **464+ studios**, **1,700+ PRO albums**, **150K+ views**, and **312K+ downloads**, reaching a real peak of **685K requests/day** with **0 Worker errors**.
+**StudioFlow Cloud** runs a multi-product serverless SaaS platform across **16 Cloudflare Workers** (launched in two months; peak daily traffic reached **685K requests/day**).
 
-As read traffic scaled rapidly, D1 `rows_read` became the dominant bottleneck and cost risk — even though the underlying dataset was modest and mostly read-heavy.
+As read traffic scaled, D1 `rows_read` became the dominant cost and latency risk — even though the underlying dataset was modest and mostly read-heavy.
 
 ---
 
 ## Before vs After Results
 
+> *Figures compare matched pre- and post-change observation windows under comparable workload. Percentages show exact calculation from reported rounded values.*
+
 | Metric | Before | After | Change |
 | :--- | :---: | :---: | :---: |
-| **D1 Rows Read / Day** | `2,292.4M` | `46.5M` | **-98.0%** |
-| **Average Rows Read / Query** | `1,278` | `42` | **-96.7%** |
-| **Peak Daily Traffic** | — | `685K req/day` | Sustained |
-| **Cloudflare Worker Errors** | — | `0 / 16 Workers` | Clean |
+| **D1 Rows Read / Day** | `2,292.4M` | `46.5M` | **`-97.97%` (~98%)** |
+| **Average Rows Read / Query** | `1,278` | `42` | **`-96.71%` (~97%)** |
+| **Peak Daily Traffic Observed** | — | `685K req/day` | Sustained *(post-launch peak)* |
 
 ---
 
-## Root Cause Analysis
+## Root Cause Analysis (Separating Query Volume vs Scan Width vs Row Size)
 
-1. **Read Amplification on Hot Paths:** High-frequency public read requests repeatedly hit D1 directly for metadata and status checks that rarely changed within short windows.
-2. **Wide / Mixed-Temperature Tables:** Lightweight lookup fields (IDs, visibility flags, slugs, timestamps) lived alongside larger, rarely-needed payload columns in the same table, inflating rows scanned and cache serialization overhead.
-3. **Missing Read-Through Shield:** Repeated bursts (event guests refreshing galleries, crawlers, and polling clients) bypassed edge/KV caching and multiplied identical queries.
+It is important not to conflate **three different levers** on Cloudflare D1:
+
+1. **Missing Read-Through Shield (Inflates Query Volume):**  
+   Repeated bursts (refreshing clients, crawlers, and polling) hit D1 directly for metadata that rarely changed within short windows. **Tiered Edge/KV caching** reduces how many queries reach D1.
+2. **Insufficient Index Selectivity (Inflates Billed `rows_read` per Query):**  
+   Hot lookup queries scanned far more rows than needed because indexes did not match the exact `WHERE` + `ORDER BY` shape. **Selective indexes (`SEARCH ... USING INDEX`)** reduce rows scanned per query — which is what drives billed `rows_read`.
+3. **Wide / Mixed-Temperature Rows (Inflates Byte I/O & Cache Serialization Overhead):**  
+   Lightweight lookup fields lived alongside large, rarely-needed payload blobs. **Hot/cold table separation** reduces row byte size, memory/cache payload size, and transfer overhead — *note: shrinking row width alone does **not** reduce billed `rows_read` unless queries also scan fewer rows.*
 
 ---
 
@@ -35,32 +41,27 @@ As read traffic scaled rapidly, D1 `rows_read` became the dominant bottleneck an
 
 ```mermaid
 flowchart LR
-    subgraph BEFORE["Before: Direct Hot-Path Scanning (2,292.4M rows/day)"]
+    subgraph BEFORE["Before: Uncached Queries + Broad Scans (2,292.4M rows/day)"]
         C1["Clients (Peak 685K req/day)"] --> W1["Cloudflare Workers"]
         W1 -->|"Every read hits DB"| D1_OLD["Wide Mixed Table (1,278 rows/query)"]
     end
 
-    subgraph AFTER["After: Tiered Cache + Hot/Cold Separation (46.5M rows/day)"]
+    subgraph AFTER["After: Tiered Cache + Selective Indexes + Hot/Cold Split (46.5M rows/day)"]
         C2["Clients (Peak 685K req/day)"] --> W2["Cloudflare Workers"]
-        W2 -->|"1. Fast hit"| EC["Edge Cache (Short TTL)"]
+        W2 -->|"1. Cuts query volume"| EC["Edge Cache (Short TTL)"]
         EC -->|"Miss"| KV["KV Read-Through Cache"]
-        KV -->|"Miss (2. Narrow lookup)"| D1_HOT["Hot Index Table (42 rows/query)"]
-        W2 -.->|"3. Only on detail/edit"| D1_COLD["Cold Payload / Archive Store"]
+        KV -->|"Miss (2. Indexed lookup)"| D1_HOT["Hot Index Table (42 rows/query)"]
+        W2 -.->|"3. Detail/edit only"| D1_COLD["Cold Payload Store (Smaller I/O)"]
     end
 ```
 
 ---
 
-## Sanitized Conceptual Patterns
+## Reproducible Index Check (Synthetic `EXPLAIN QUERY PLAN`)
 
-> *Illustrative pseudocode and generic SQL concepts only — not production source code or real schema definitions.*
-
-### Pattern 1: Hot Metadata vs Cold Payload Separation
-
-Keep the high-frequency lookup table narrow, indexed on the exact access key, and free of large JSON blobs or historical logs. See [docs/schema-separation.md](./docs/schema-separation.md) for more detail.
+> *100% synthetic schema & SQL for local verification — not production tables or data.*
 
 ```sql
--- Illustrative concept: Narrow hot lookup table (fast scans, minimal rows_read)
 CREATE TABLE items_hot (
   item_id      TEXT PRIMARY KEY,
   public_slug  TEXT NOT NULL UNIQUE,
@@ -72,56 +73,52 @@ CREATE TABLE items_hot (
 CREATE INDEX idx_items_hot_owner_updated
   ON items_hot (owner_id, updated_at DESC);
 
--- Illustrative concept: Cold detail payload fetched only when explicitly opened
 CREATE TABLE items_payload (
   item_id      TEXT PRIMARY KEY,
   config_json  TEXT NOT NULL,
   notes_text   TEXT,
   synced_at    INTEGER NOT NULL
 );
+
+-- Verify the query uses SEARCH via index rather than SCAN
+EXPLAIN QUERY PLAN
+SELECT item_id, public_slug, visibility, updated_at
+FROM items_hot
+WHERE owner_id = 'owner-demo-1'
+ORDER BY updated_at DESC
+LIMIT 20;
 ```
 
-### Pattern 2: Bounded Read-Through Caching Flow
+What to look for:
+- **Avoid:** `SCAN items_hot` *(reads every row in the table; multiplies billed `rows_read`)*
+- **Prefer:** `SEARCH items_hot USING INDEX idx_items_hot_owner_updated (owner_id=?)` *(scans only matching rows)*
 
-See [docs/cache-invalidation.md](./docs/cache-invalidation.md) for TTL layering, targeted invalidation, and burst handling notes.
-
-```text
-function getPublicItem(slug):
-  1. Check Edge Cache (bounded short TTL)        -> return immediately on hit
-  2. Check KV Read-Through Cache (by slug)       -> warm Edge Cache & return on hit
-  3. Query indexed hot lookup table ONLY         -> verify active visibility
-  4. Populate KV (bounded TTL) + Edge Cache
-  5. Return lightweight projection (load cold payload only on dedicated detail route)
-
-onItemMutation(item_id, slug):
-  1. Commit additive write to D1
-  2. Purge/refresh KV key for slug (edge converges within bounded TTL)
-```
+See [docs/schema-separation.md](./docs/schema-separation.md) and [docs/cache-invalidation.md](./docs/cache-invalidation.md) for deeper notes.
 
 ---
 
-## Zero-Data-Loss Rollout Checklist
+## Safe Rollout Checklist
 
-To migrate live traffic without risking existing customer records or active URLs:
-
-1. **Additive Schema Changes Only:** Add new narrow tables/indexes alongside existing tables (`CREATE TABLE IF NOT EXISTS`, `ADD COLUMN ... DEFAULT`). Never run destructive `DROP` / `TRUNCATE` / `INSERT OR REPLACE` on live customer tables.
+1. **Additive Schema Changes Only:** Add new narrow tables/indexes alongside existing tables (`CREATE TABLE IF NOT EXISTS`, `ADD COLUMN ... DEFAULT`). Never run destructive `DROP` / `TRUNCATE` / `INSERT OR REPLACE` on live tables.
 2. **Dual-Write & Backfill:** Write new mutations to both structures while idempotently backfilling historical rows in small batches.
-3. **Verify Parity:** Compare pre- and post-migration row counts (`afterCount >= beforeCount`) and validate key read endpoints return identical payloads and HTTP 200.
-4. **Gradual Read Cutover:** Enable read-through caching and switch hot reads to the narrow table while keeping fallback capability.
-5. **Observe Metrics:** Track `rows_read` per query, Worker error rates, and cache hit ratio over real peak traffic before retiring redundant read paths.
+3. **Verify Parity & Key Invariants:** Compare row counts (`afterCount >= beforeCount`) **and** verify sampled critical IDs/contents match (counts alone do not catch `A,B → A,C` replacements).
+4. **Gradual Read Cutover:** Enable read-through caching and switch hot reads to the indexed narrow table while keeping fallback capability.
+5. **Measure Real `rows_read`:** Track billed `rows_read` per query, cache hit ratio, and latency over comparable windows before retiring redundant read paths.
 
 ---
 
 ## Key Lessons Learned
 
-- **Measure before tuning:** A single hot endpoint's `rows_read` multiplier often dominates total database billing far more than table size.
-- **Schema shape drives cost on serverless SQLite:** Separating hot index fields from cold blobs makes both queries and cache entries dramatically cheaper.
-- **Short TTL beats complex invalidation:** Combining bounded short TTLs with targeted key invalidation on writes gave predictable freshness with minimal operational complexity.
+- **Distinguish the 3 D1 levers:** Caching cuts query count; selective indexes cut `rows_read` per query; narrow tables cut byte I/O and cache size.
+- **Measure before scaling hardware:** A single unindexed hot endpoint can dominate database billing far more than total dataset size.
+- **Short TTL beats complex invalidation:** Combining bounded short TTLs with targeted key invalidation on writes delivered predictable freshness with minimal complexity.
 
 ---
 
-## Deep Dives
+## References
 
+- [Cloudflare D1 Pricing (`rows_read` billing)](https://developers.cloudflare.com/d1/platform/pricing/)
+- [Cloudflare D1 Best Practices: Use Indexes](https://developers.cloudflare.com/d1/best-practices/use-indexes/)
 - [Hot vs Cold Schema Separation](./docs/schema-separation.md)
 - [Tiered Caching & Invalidation Strategy](./docs/cache-invalidation.md)
 
@@ -129,8 +126,8 @@ To migrate live traffic without risking existing customer records or active URLs
 
 ## Security & IP Notice
 
-This repository contains sanitized architectural notes, illustrative conceptual patterns, and public aggregate metrics only. Proprietary production source code, real schemas, internal endpoints, credentials, and customer data remain strictly private.
+This repository contains sanitized architectural notes, synthetic SQL examples, and aggregate benchmark metrics only. Proprietary production source code, real schemas, internal endpoints, credentials, and customer data remain strictly private.
 
----
+License: [All Rights Reserved](./LICENSE)
 
-**Author:** Nuttawut Suratin (Boom) — [StudioFlow Cloud](https://studioflowcloud.com) · [GitHub Profile](https://github.com/nuttawut-suratin)
+**Author:** Nuttawut Suratin (Boom) — [nuttawut.com](https://nuttawut.com) · [GitHub Profile](https://github.com/nuttawut-suratin)
